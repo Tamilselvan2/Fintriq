@@ -11,6 +11,29 @@ export const getAccessToken = () => accessToken;
 
 const normalizeApiUrl = (url: string) => url.replace(/\/+$/, '').replace(/\/api$/i, '');
 const apiHost = normalizeApiUrl(process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5000');
+const DB_UNAVAILABLE_MESSAGE =
+  'Database is temporarily unavailable. It may be waking up—please try again in a few moments.';
+
+const isDatabaseOrServiceUnavailable = (error: any): boolean => {
+  const status = error?.response?.status;
+  const message = String(error?.response?.data?.message || '');
+  return (
+    status === 503 ||
+    error?.response?.data?.code === 'SERVICE_UNAVAILABLE' ||
+    /Invalid prisma\.|Error querying the database|ENOTFOUND|tenant\/user .* not found|Can't reach database server|ECONNREFUSED/i.test(
+      message
+    )
+  );
+};
+
+const sanitizeServiceUnavailableError = (error: any, message: string) => {
+  if (error?.response?.data && typeof error.response.data === 'object') {
+    error.response.data.message = message;
+  } else if (error && !error.response) {
+    error.message = message;
+  }
+};
+
 const api = axios.create({
   baseURL: `${apiHost}/api`,
   withCredentials: true, // Send cookies for refresh token
@@ -38,11 +61,25 @@ const processQueue = (error: any, token: string | null = null) => {
   failedQueue = [];
 };
 
-// Response interceptor: handle 401 and refresh
+// Response interceptor: handle 401, 429, and service/DB unavailability
 api.interceptors.response.use(
   (response) => response,
   async (error) => {
     const originalRequest = error.config;
+
+    // --- 503 / Database unavailable / Network unreachable ---
+    if (isDatabaseOrServiceUnavailable(error)) {
+      sanitizeServiceUnavailableError(error, DB_UNAVAILABLE_MESSAGE);
+      return Promise.reject(error);
+    }
+
+    if (!error.response && !axios.isCancel(error)) {
+      sanitizeServiceUnavailableError(
+        error,
+        'Unable to reach the server. Please check your connection or try again in a moment.'
+      );
+      return Promise.reject(error);
+    }
 
     // --- 429 Rate Limit: show countdown toast ---
     if (error.response?.status === 429) {
@@ -107,7 +144,13 @@ api.interceptors.response.use(
         processQueue(null, newAccessToken);
         
         return api(originalRequest);
-      } catch (refreshError) {
+      } catch (refreshError: any) {
+        if (isDatabaseOrServiceUnavailable(refreshError) || !refreshError?.response) {
+          sanitizeServiceUnavailableError(refreshError, DB_UNAVAILABLE_MESSAGE);
+          processQueue(refreshError, null);
+          return Promise.reject(refreshError);
+        }
+
         processQueue(refreshError, null);
         setAccessToken(null);
         // Dispatch custom event to trigger hard logout
